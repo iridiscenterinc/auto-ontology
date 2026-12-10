@@ -51,14 +51,6 @@ def test_step_rejects_none_turn_type():
         step(sess, turn_type=None)
 
 
-def test_debug_seed_sets_resume_from():
-    sess = _make_session()
-    _apply_debug_seed(sess, debug_error=None)
-    assert sess.path_state["_resume_from"] == "reconstruct_sql"
-    assert sess.path_state["sql_attempts"] == 0
-    assert sess.path_state["error_analysis_done"] is False
-
-
 def test_debug_seed_sets_error():
     sess = _make_session()
     _apply_debug_seed(sess, debug_error="column X does not exist")
@@ -94,7 +86,6 @@ def test_step_routes_exec_error_through_debug_path():
     assert isinstance(action, SubmitSQLAction)
     assert action.sql == "SELECT column FROM aliens"
     assert sess.path_state["error"] == actual_error
-    assert sess.path_state["_resume_from"] == "reconstruct_sql"
 
 
 def test_follow_up_seed_sets_working_question():
@@ -113,9 +104,13 @@ def test_follow_up_seed_clears_sql_keys():
     sess = _make_session()
     sess.path_state["sql_code"] = "SELECT 1"
     sess.path_state["normalized_question"] = "old"
+    sess.path_state["sql_is_snapshot"] = True
+    sess.last_submitted_sql = "SELECT 1"
     _apply_follow_up_seed(sess, follow_up_question="Show totals.")
     assert "sql_code" not in sess.path_state
+    assert sess.last_submitted_sql == ""
     assert "normalized_question" not in sess.path_state
+    assert "sql_is_snapshot" not in sess.path_state
 
 
 def test_step_initial_sets_question():
@@ -234,7 +229,6 @@ def test_sql_generation_includes_raw_clarifications_in_evidence():
     payload = mock_generate.call_args.args[0]
     assert sql == "SELECT 1"
     assert payload["question"] == "original question"
-    assert payload["enriched_question"] == "expanded merged question"
     assert "## Expanded Question" in payload["evidence"]
     assert (
         "Question: Which formula?\nAnswer: Divide cost by revenue."
@@ -242,6 +236,29 @@ def test_sql_generation_includes_raw_clarifications_in_evidence():
     )
     assert "out of scope" not in payload["evidence"]
     assert "generated evidence" in payload["evidence"]
+    assert payload["shorten_answer"] is False
+
+
+def test_sql_generation_passes_shorten_answer_through():
+    sess = _make_session(connectors=[], shorten_answer=True)
+
+    with (
+        patch(
+            "auto_ontology.retrieval.interactive.coordinator.generate_evidence",
+            return_value="",
+        ),
+        patch(
+            "auto_ontology.retrieval.interactive.coordinator.ground_external_knowledge",
+            return_value="",
+        ),
+        patch(
+            "auto_ontology.retrieval.text_to_sql.main.get_agent_response_with_state",
+            return_value={"sql_code": "SELECT 1"},
+        ) as mock_generate,
+    ):
+        _run_sql_generation(sess)
+
+    assert mock_generate.call_args.args[0]["shorten_answer"] is True
 
 
 # ── numeric type retry on a wrong-answer debug turn ─────────────────────────
@@ -305,6 +322,7 @@ def test_wrong_answer_debug_resubmits_the_opposite_numeric_type():
 
     assert action.sql == "SELECT CAST(AVG(x) AS DECIMAL) AS v FROM aliens"
     assert connector.executed == [action.sql]  # verified before it is submitted
+    assert sess.last_submitted_sql == action.sql
 
 
 def test_decimal_first_submit_retries_as_double_precision():
@@ -482,6 +500,14 @@ def test_create_session_leaves_alignment_off_by_default():
 
 def test_create_session_can_opt_in_to_alignment():
     assert _new_session(numeric_type_alignment=True).numeric_type_alignment is True
+
+
+def test_create_session_leaves_shorten_answer_off_by_default():
+    assert _new_session().shorten_answer is False
+
+
+def test_create_session_can_opt_in_to_shorten_answer():
+    assert _new_session(shorten_answer=True).shorten_answer is True
 
 
 def test_first_submit_records_which_numeric_type_it_returned():

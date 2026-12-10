@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Union
 
-# NOTE: get_agent_response_with_state and TextToSQLPayload are imported lazily
+# NOTE: get_agent_response_with_state and AgentRequest are imported lazily
 # inside _run_sql_generation to avoid triggering LLM client initialisation at
 # import time (which requires NVIDIA_API_KEY to be set).
 from concurrent.futures import ThreadPoolExecutor
@@ -15,11 +15,9 @@ from concurrent.futures import ThreadPoolExecutor
 from .clarify import (
     should_clarify,
     refresh_grounded_knowledge,
-    prune_resolved_terms,
     _STUCK_PHRASES,
     should_inject_default_sort,
     _DEFAULT_SORT_HINT,
-    _format_resolved_schema_terms,
 )
 from .kb_coverage import expand_kb_with_children
 from .output_type import (
@@ -31,29 +29,23 @@ from .output_type import (
 from .conditional_output import conditional_output_enabled, get_conditional_output_hint
 from .completeness import detect_incomplete_formulas
 from .evidence import (
-    build_grounded_terms_hint,
     generate_evidence,
 )
 from .followup_merge import merge_follow_up_question
 from .grounding import ground_external_knowledge
 from .merge import merge_clarification
+from . import sql_postprocess
 from .types import AskUserAction, InteractivePhase, SubmitSQLAction, TurnType
 from .state import InteractiveSessionState
-from auto_ontology.retrieval.text_to_sql.chat_sql import execute_chat_sql
 from auto_ontology.retrieval.text_to_sql.connector_routing import (
     resolve_connector_from_tables,
 )
 from auto_ontology.retrieval.text_to_sql.numeric_types import (
     dominant_kind,
-    flip_numeric_output_types,
-    float_json_arithmetic,
     numeric_column_kinds,
     opposite_target,
     order_by_leading_aggregate,
-    order_groups_by_identifier,
-    order_periods_chronologically,
     result_values_digest,
-    sum_decimal_casts_to_integer,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,7 +59,7 @@ def _apply_debug_seed(
     *,
     debug_error: str | None = None,
 ) -> None:
-    """Prepare path_state to resume at reconstruct_sql with the submit feedback as context.
+    """Record the submit feedback in path_state for the debug turn.
 
     *debug_error* is an already-extracted DB error string the caller obtained
     from its own submit response (see `step`'s *turn_type* param) — a given
@@ -75,7 +67,6 @@ def _apply_debug_seed(
     "wrong results" case (SQL ran but the answer didn't match — no execution
     error to report).
     """
-    session.path_state["_resume_from"] = "reconstruct_sql"
     if debug_error is not None:
         session.path_state["error"] = debug_error
         logger.info("Debug seed: execution error → %s", debug_error[:200])
@@ -123,54 +114,23 @@ def _apply_debug_seed(
             "when the result values stay unchanged)."
         )
         logger.info("Debug seed: wrong results — injecting targeted hints")
-    # Preserve round 1's reconstruction lineage as read-only prompt context
-    # before wiping "failed_attempts" below — see sql_reconstruction.py's
-    # history_section, which renders "prior_round_failed_attempts" alongside
-    # this turn's own attempts so the debug turn's LLM can see e.g. "you
-    # already tried the flattened JSONB key and were told it was wrong"
-    # instead of reconstructing from scratch with no memory of round 1's
-    # fixes. This is deliberately a *separate* key from "failed_attempts":
-    # the routers in text_to_sql_graph.py (route_sql_validation,
-    # _make_soft_check_router) gate on len(failed_attempts), so carrying the
-    # round 1 list forward under that same key would eat into the fresh
-    # reconstruction budget the counter-reset below exists to guarantee.
-    # Content and count are tracked separately on purpose.
-    prior_round_failed_attempts = session.path_state.get("failed_attempts")
-    if prior_round_failed_attempts:
-        session.path_state["prior_round_failed_attempts"] = prior_round_failed_attempts
 
-    session.path_state["sql_attempts"] = 0
-    session.path_state["reconstruction_count"] = 0
-    session.path_state["error_analysis_done"] = False
-    # "failed_attempts" controls reconstruction and the unified validator's
-    # intent-LLM retry safeguard (len(failed_attempts) > 5). It must reset here
-    # too, or a debug turn inherits the attempt count from the PRIOR turn and
-    # can skip the intent phase almost immediately, cutting off the fresh
-    # repair budget this turn is supposed to get.
-    #
-    # "jsonb_path_repair_attempts" is JsonbPathCheckAgent's bounded counter
-    # (see jsonb_path_check.py, capped at _MAX_REPAIR_ATTEMPTS) — it stays at
-    # its capped value forever once exhausted in this phase, so without
-    # popping it here the debug turn's from-scratch reconstruction (which can
-    # reintroduce the exact class of bug the check already fixed, e.g.
-    # flattening a nested JSONB key back out) gets zero path-check coverage
-    # instead of the fresh attempt budget every other repair guard below
-    # already gets. "join_path_repair_attempts" is the analogous counter for
-    # JoinPathCheckAgent — same reasoning.
-    # "value_repair_attempted" (proactive_value_check.py, empty_result_value_repair.py),
-    # "null_jsonb_retry_attempted", and "empty_like_retry_attempted"
-    # (empty_like_result_check.py) are the same one-shot-per-phase shape —
-    # popped here so each repair gets its one fresh attempt on the new turn's
-    # SQL instead of silently no-opping because a prior turn already used it.
-    for key in (
-        "failed_attempts",
-        "jsonb_path_repair_attempts",
-        "join_path_repair_attempts",
-        "value_repair_attempted",
-        "null_jsonb_retry_attempted",
-        "empty_like_retry_attempted",
-    ):
-        session.path_state.pop(key, None)
+
+def _submitted_sql(session: InteractiveSessionState) -> str:
+    """The SQL the grader evaluated, falling back to the generated SQL."""
+    return session.last_submitted_sql or session.path_state.get("sql_code") or ""
+
+
+def _previous_attempt_note(session: InteractiveSessionState) -> str:
+    """The rejected SQL and the feedback `_apply_debug_seed` recorded, or ""."""
+    feedback = session.path_state.get("error")
+    sql = _submitted_sql(session).strip()
+    if not isinstance(feedback, str) or not feedback.strip() or not sql:
+        return ""
+    return (
+        "## Previous Attempt (rejected; fix it rather than repeat it)\n"
+        f"{sql}\n\n## Feedback\n{feedback.strip()}"
+    )
 
 
 def _apply_follow_up_seed(
@@ -187,56 +147,22 @@ def _apply_follow_up_seed(
     follow_up_q = follow_up_question or ""
 
     # Clear Phase 1 SQL artifacts; keep relevant_tables as merge hints.
-    # Also clear similar_questions so Phase 1 VDB-retrieved examples don't bleed in —
-    # Phase 1 context is injected explicitly via the follow-up instruction block instead.
-    #
-    # The repair/one-shot-guard keys (failed_attempts through
-    # empty_like_retry_attempted) reset here for the same reason
-    # _apply_debug_seed resets them: Phase 2 asks a fresh question
-    # and gets a fresh repair budget.
     for key in (
         "normalized_question",
         "sql_code",
         "sql_generation_result",
         "error",
-        "sql_attempts",
-        "reconstruction_count",
-        "error_analysis_done",
-        "_resume_from",
         "final_response",
         "sql_response_from_db",
-        "similar_questions",
-        "failed_attempts",
-        "jsonb_path_repair_attempts",
-        "join_path_repair_attempts",
-        "value_repair_attempted",
-        "null_jsonb_retry_attempted",
-        "empty_like_retry_attempted",
+        "sql_is_snapshot",
     ):
         session.path_state.pop(key, None)
+    session.last_submitted_sql = ""
 
     # Carry the full Phase 1 KB union into Phase 2 Evidence generation,
     # then reset so Phase 2 accumulates its own entries fresh.
     session.prior_round_grounded_knowledge = session.cumulative_grounded_knowledge
     session.cumulative_grounded_knowledge = ""
-    # Phase 2 asks a different question — don't carry Phase 1's cross-turn
-    # KB/VDB disambiguation bookkeeping into it (see clarify.py).
-    session._ever_kb_covered_norms = set()
-    session._ever_vdb_hit_norms = {}
-    session._ever_term_to_kb_entry = {}
-    session._kb_vdb_adjudicated_norms = set()
-    # Same reasoning for collision-resolution notes: unlike _collision_hit_verdicts
-    # (keyed by stable column id — a schema fact, still valid across phases),
-    # these are injected verbatim into Evidence and reference Phase 1's specific
-    # entities/columns, which are usually irrelevant to Phase 2's question.
-    session._collision_resolution_notes = []
-    # Same reasoning again for pending-ambiguity resolution: the notes are injected
-    # verbatim into Evidence and reference Phase 1's specific entities, and the
-    # one-shot guard must be re-armed so Phase 2's own ambiguous entities (a fresh
-    # working_question can surface new ones) actually get resolved instead of being
-    # silently skipped because Phase 1 already flipped the flag.
-    session._ambiguity_resolved = False
-    session._ambiguity_resolution_notes = []
     # scalar_hint is one-way (False→True) per question — Phase 1's verdict on
     # its question says nothing about Phase 2's, and leaving it True would
     # force SCALAR_HINT into Phase 2's Evidence (steering toward an aggregate
@@ -248,7 +174,6 @@ def _apply_follow_up_seed(
     session.original_question = session.working_question
     session.clarify_history = []
     session._pending_question = None
-    session._forced_terms_asked = set()
     session.max_clarify_turns = 0
     logger.info(
         "[%s] Phase 2 Query: \033[1;35m%s\033[0m",
@@ -285,7 +210,7 @@ def _format_user_clarifications(session: InteractiveSessionState) -> str:
 def _run_sql_generation(session: InteractiveSessionState) -> str:
     """Call Auto Ontology and persist the returned path_state back to session."""
     from auto_ontology.retrieval.text_to_sql.main import get_agent_response_with_state
-    from auto_ontology.retrieval.text_to_sql.state import TextToSQLPayload
+    from auto_ontology.retrieval.text_to_sql.state import AgentRequest
 
     # For debug turns that skip clarification, run grounding now to get KB context.
     # For normal turns, cumulative_grounded_knowledge already has everything from clarification.
@@ -302,8 +227,6 @@ def _run_sql_generation(session: InteractiveSessionState) -> str:
     p1_question = session.prior_round_question or ""
 
     # Build Evidence from the union of: Phase 1 carry-over + this-phase KB turns + debug extra.
-    # VDB resolved hits are column descriptions, not formulas — the SQL generator
-    # rediscovers schema mappings via its own VDB; they only benefit the decide-LLM prompt.
     combined_knowledge = "\n".join(
         filter(
             None,
@@ -360,32 +283,7 @@ def _run_sql_generation(session: InteractiveSessionState) -> str:
         )
     user_clarifications_note = _format_user_clarifications(session)
 
-    resolved_terms_section = build_grounded_terms_hint(session)
-    evidence = generate_evidence(
-        evidence_question, combined_knowledge, resolved_terms_section
-    )
-    if session._collision_resolution_notes:
-        # Injected directly rather than left to evidence-gen's LLM to relay —
-        # that step isn't reliable about preserving instructions passed through it.
-        evidence = "\n".join(
-            filter(None, [evidence, *session._collision_resolution_notes])
-        )
-        logger.info(
-            "[%s] SQL gen — injected %d collision-resolution note(s)",
-            session.task_id,
-            len(session._collision_resolution_notes),
-        )
-    if session._ambiguity_resolution_notes:
-        # Same reasoning as _collision_resolution_notes above — injected
-        # directly, not left to evidence-gen's LLM to relay.
-        evidence = "\n".join(
-            filter(None, [evidence, *session._ambiguity_resolution_notes])
-        )
-        logger.info(
-            "[%s] SQL gen — injected %d ambiguity-resolution note(s)",
-            session.task_id,
-            len(session._ambiguity_resolution_notes),
-        )
+    evidence = generate_evidence(evidence_question, combined_knowledge)
     if should_inject_default_sort(session.working_question):
         evidence = "\n".join(filter(None, [evidence, _DEFAULT_SORT_HINT]))
         logger.info("[%s] SQL gen — injected default DESC sort hint", session.task_id)
@@ -399,6 +297,11 @@ def _run_sql_generation(session: InteractiveSessionState) -> str:
             logger.info(
                 "[%s] SQL gen — injected conditional output hint", session.task_id
             )
+    if previous_attempt_note := _previous_attempt_note(session):
+        # The SQL generator starts each run afresh, so a debug turn's rejected
+        # SQL and its feedback reach it only through evidence.
+        evidence = "\n".join(filter(None, [evidence, previous_attempt_note]))
+        logger.info("[%s] SQL gen — injected previous attempt", session.task_id)
     if expanded_question_note or user_clarifications_note or phase1_sql_reference_note:
         evidence = (
             expanded_question_note
@@ -414,40 +317,27 @@ def _run_sql_generation(session: InteractiveSessionState) -> str:
     if evidence:
         logger.info("[%s] SQL gen — Evidence: %s", session.task_id, evidence)
 
-    payload: TextToSQLPayload = {
+    payload: AgentRequest = {
         "question": question,
         "evidence": evidence,
-        # Same merged/clarified question that expanded_question_note carries
-        # into evidence above, minus the hint blocks and SQL reference —
-        # for consumers (e.g. the relevance filter) that want the clarified
-        # intent but not sort/scalar/output-shape noise.
-        "enriched_question": (
-            session.working_question if session.working_question != question else ""
-        ),
-        "data_retriever": session.data_retriever,
-        "semantic_retriever": session.semantic_retriever,
         "connectors": session.connectors,
         "path_state": dict(
             session.path_state
         ),  # copy so Auto Ontology doesn't mutate in place
-        "acronyms": [],
-        "custom_prompts": combined_knowledge,  # full union as low-priority fallback
-        "calculation_only": True,
-        "shorten_answer": True,
-        "validate_sql_values": True,
         # The grader compares numbers exactly, so a float and a numeric holding
         # the same value disagree: keep our explicit casts on the numeric side.
         "numeric_type_alignment": session.numeric_type_alignment,
-        "skip_evidence_refinement": session.skip_evidence_refinement,
+        "shorten_answer": session.shorten_answer,
+        # The interactive grader scores SQL, so neither a prediction nor an
+        # answer to an information question without SQL is ever an answer.
+        "prediction": False,
+        "calculation_only": True,
     }
     result = get_agent_response_with_state(payload)
 
     # Merge returned path_state back into durable session path_state
     if returned_ps := result.get("path_state"):
         session.path_state.update(returned_ps)
-
-    # Clear resume_from after use so next call goes through full pipeline
-    session.path_state.pop("_resume_from", None)
 
     return result.get("sql_code", "")
 
@@ -490,38 +380,20 @@ def _align_mixed_numeric_types(session: InteractiveSessionState, sql: str) -> st
     if not kinds or not ({"decimal", "float"} <= set(kinds)):
         return sql
 
-    connector = resolve_connector_from_tables(
+    aligned, df = sql_postprocess.align_mixed_numeric_types(
+        _session_connector(session), sql, kinds, session.task_id
+    )
+    if df is not None:
+        session.path_state["result_numeric_kinds"] = numeric_column_kinds(df)
+        session.path_state["result_numeric_kinds_sql"] = aligned.strip()
+        session.path_state["result_values_digest"] = result_values_digest(df)
+    return aligned
+
+
+def _session_connector(session: InteractiveSessionState) -> Any:
+    return resolve_connector_from_tables(
         session.path_state.get("relevant_tables") or [], session.connectors
     )
-    if connector is None:
-        return sql
-    aligned = flip_numeric_output_types(
-        sql, getattr(connector, "dialect", None), kinds, "numeric"
-    )
-    if not aligned:
-        return sql
-    try:
-        df = execute_chat_sql(connector, aligned, kind="mixed numeric type alignment")
-    except Exception as exc:  # noqa: BLE001 — fall back to the SQL as generated
-        logger.warning(
-            "[%s] Mixed numeric type alignment did not run (%s); keeping the generated SQL",
-            session.task_id,
-            exc,
-        )
-        return sql
-    from auto_ontology.retrieval.text_to_sql.numeric_types import (
-        numeric_column_kinds,
-        result_values_digest,
-    )
-
-    session.path_state["result_numeric_kinds"] = numeric_column_kinds(df)
-    session.path_state["result_numeric_kinds_sql"] = aligned.strip()
-    session.path_state["result_values_digest"] = result_values_digest(df)
-    logger.info(
-        "[%s] Unified mixed decimal/float output columns to numeric",
-        session.task_id,
-    )
-    return aligned
 
 
 def _flip_numeric_types_for_retry(session: InteractiveSessionState, sql: str) -> str:
@@ -564,31 +436,13 @@ def _flip_numeric_types_for_retry(session: InteractiveSessionState, sql: str) ->
         )
         return _align_mixed_numeric_types(session, sql)
 
-    connector = resolve_connector_from_tables(
-        session.path_state.get("relevant_tables") or [], session.connectors
-    )
-    if connector is None:
-        return sql
-    flipped = flip_numeric_output_types(
-        sql, getattr(connector, "dialect", None), kinds, opposite_target(first_kind)
-    )
-    if not flipped:
-        return sql
-    try:
-        execute_chat_sql(connector, flipped, kind="numeric type retry")
-    except Exception as exc:  # noqa: BLE001 — fall back to the SQL as generated
-        logger.warning(
-            "[%s] Numeric type retry did not run (%s); keeping the generated SQL",
-            session.task_id,
-            exc,
-        )
-        return sql
-    logger.info(
-        "[%s] Debug retry: numeric columns moved to the opposite type (first submit was %s)",
+    return sql_postprocess.flip_numeric_types(
+        _session_connector(session),
+        sql,
+        kinds,
+        opposite_target(first_kind),
         session.task_id,
-        first_kind,
     )
-    return flipped
 
 
 def _retry_double_without_a_recorded_type(
@@ -603,30 +457,9 @@ def _retry_double_without_a_recorded_type(
     still has the other side left: ``double precision``. The rewritten
     statement is kept only when it executes.
     """
-    connector = resolve_connector_from_tables(
-        session.path_state.get("relevant_tables") or [], session.connectors
+    return sql_postprocess.flip_numeric_types(
+        _session_connector(session), sql, kinds, "double", session.task_id
     )
-    if connector is None:
-        return sql
-    flipped = flip_numeric_output_types(
-        sql, getattr(connector, "dialect", None), kinds, "double"
-    )
-    if not flipped:
-        return sql
-    try:
-        execute_chat_sql(connector, flipped, kind="numeric type retry")
-    except Exception as exc:  # noqa: BLE001 — fall back to the SQL as generated
-        logger.warning(
-            "[%s] Decimal-to-double retry did not run (%s); keeping the generated SQL",
-            session.task_id,
-            exc,
-        )
-        return sql
-    logger.info(
-        "[%s] Debug retry: decimal columns moved to double precision (no first-submit numeric type)",
-        session.task_id,
-    )
-    return flipped
 
 
 # ── LLM accessor ────────────────────────────────────────────────────────────
@@ -673,6 +506,8 @@ def create_session(
     external_kb_children_map: dict | None = None,
     skip_evidence_refinement: bool = False,
     numeric_type_alignment: bool = False,
+    column_meanings: str = "",
+    shorten_answer: bool = False,
 ) -> InteractiveSessionState:
     return InteractiveSessionState(
         session_id=session_id,
@@ -680,12 +515,14 @@ def create_session(
         db_name=db_name,
         db_schema=db_schema,
         external_kb=external_kb,
+        column_meanings=column_meanings,
         original_question=question,
         working_question=question,
         max_clarify_turns=max_clarify_turns,
         external_kb_children_map=external_kb_children_map or {},
         skip_evidence_refinement=skip_evidence_refinement,
         numeric_type_alignment=numeric_type_alignment,
+        shorten_answer=shorten_answer,
         data_retriever=data_retriever,
         semantic_retriever=semantic_retriever,
         connectors=connectors,
@@ -789,53 +626,6 @@ def step(
         # KB coverage to update cumulative_grounded_knowledge for Evidence generation.
         refresh_grounded_knowledge(session)
 
-    # Decision to proceed (whatever the reason — turn budget exhausted, or
-    # should_clarify judging PROCEED above) — resolve any still-open ambiguous
-    # entities from the final working_question, so the SQL generator gets a real
-    # decision instead of the vague "choose whichever fits" note. Gated on the
-    # proceed decision itself, not on turn count, so it isn't tied to the
-    # max_clarify_turns mechanic specifically.
-    #
-    # _ambiguity_resolved guards this to run once per *phase*, not once per
-    # handle_turn call: a DEBUG turn (SQL rejected, "fix it") re-enters this same
-    # function and falls through to _run_sql_generation again after the flag is
-    # already True from the first pass, so it correctly skips re-resolving —
-    # there's nothing turn-loop-specific about the guard itself, it's the same
-    # "already did this, don't repeat" flag as any one-shot-per-phase step.
-    if not session._ambiguity_resolved:
-        session._ambiguity_resolved = True
-        # Collision resolution (clarify._resolve_collisions, runs earlier in the
-        # same _find_unresolvable_entities call this turn — see entity_resolution.py)
-        # may have already settled some of these same entities on its own, more
-        # mature logic (KB-covered exclusion, composite-column handling, LLM
-        # fallback). Its outcome lands in _cached_resolved_hits. Without this
-        # check, both mechanisms could independently decide the same term and,
-        # if they disagree, inject contradicting notes into evidence with no
-        # arbitration between them — whichever landed later in the text would
-        # win by accident. Defer to collision's answer where one already exists.
-        already_resolved = {
-            entity for entity, *_ in session._cached_resolved_hits or []
-        }
-        pending = {
-            e: hits
-            for e, hits in session._last_ambiguous_hits.items()
-            if e not in already_resolved
-        }
-        if pending:
-            from .entity_resolution import resolve_pending_ambiguities
-
-            session._ambiguity_resolution_notes = resolve_pending_ambiguities(
-                session.working_question,
-                session.cumulative_grounded_knowledge,
-                pending,
-            )
-            if session._ambiguity_resolution_notes:
-                logger.info(
-                    "[%s] SQL gen — resolved %d pending ambiguous entit(y/ies)",
-                    session.task_id,
-                    len(session._ambiguity_resolution_notes),
-                )
-
     sql = _run_sql_generation(session)
     if session.numeric_type_alignment:
         kinds_before_stabilize = None
@@ -871,6 +661,7 @@ def step(
                 order_by_leading_aggregate(sql, _postgres_dialect(session)),
                 "debug order by the leading aggregate",
             )
+    session.last_submitted_sql = sql
     return SubmitSQLAction(sql=sql)
 
 
@@ -886,40 +677,16 @@ def _real_column_names(session: InteractiveSessionState, sql: str) -> set[str]:
     cached = session.path_state.get("real_column_names")
     if cached is not None:
         return set(cached)
-    connector = resolve_connector_from_tables(
-        session.path_state.get("relevant_tables") or [], session.connectors
-    )
+    connector = _session_connector(session)
     if connector is None:
         return set()
-    try:
-        frame = execute_chat_sql(
-            connector,
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = 'public' "
-            "AND data_type IN ('real', 'double precision')",
-            kind="real column names",
-        )
-    except Exception as exc:  # noqa: BLE001 — no catalog, no float rewrite
-        logger.warning(
-            "[%s] Could not list real columns (%s); leaving numeric casts",
-            session.task_id,
-            exc,
-        )
-        return set()
-    columns = getattr(frame, "columns", [])
-    if frame is None or "column_name" not in columns:
-        return set()
-    names = {str(value).lower() for value in frame["column_name"].dropna()}
+    names = sql_postprocess.real_column_names(connector, session.task_id)
     session.path_state["real_column_names"] = sorted(names)
     return names
 
 
 def _postgres_dialect(session: InteractiveSessionState) -> str | None:
-    for connector in session.connectors or []:
-        dialect = getattr(connector, "dialect", None)
-        if dialect and str(dialect).lower() in ("postgres", "postgresql"):
-            return str(dialect)
-    return None
+    return sql_postprocess.postgres_dialect(session.connectors)
 
 
 def _submit_if_it_runs(
@@ -930,66 +697,17 @@ def _submit_if_it_runs(
     *,
     same_values: bool = False,
 ) -> tuple[str, list | None]:
-    """Use *rewritten* only when it actually executes.
-
-    A failed rewrite must not replace a query that already ran. The second
-    value is the numeric column kinds of the rewrite that ran, or ``None``
-    when *rewritten* was not kept. A kept rewrite can change the type the
-    grader sees, so the first-submit kind has to come from this frame.
-
-    When *same_values* is set, the rewrite is also dropped unless its result
-    matches *sql* once numbers are rounded the way the grader rounds them.
-    ``CAST(numeric AS int)`` rounds fractional values and still executes.
-    """
+    """Use *rewritten* only when it actually executes (see `sql_postprocess.keep_if_it_runs`)."""
     if not rewritten or rewritten == sql:
         return sql, None
-    connector = resolve_connector_from_tables(
-        session.path_state.get("relevant_tables") or [], session.connectors
-    )
-    if connector is None:
-        return sql, None
-    try:
-        frame = execute_chat_sql(connector, rewritten, kind=kind)
-    except Exception as exc:  # noqa: BLE001 — keep the SQL that already executed
-        logger.warning(
-            "[%s] %s did not run (%s); keeping the previous SQL",
-            session.task_id,
-            kind,
-            exc,
-        )
-        return sql, None
-    if same_values and not _result_values_match(session, connector, sql, frame, kind):
-        return sql, None
-    logger.info("[%s] %s", session.task_id, kind)
-    return rewritten, numeric_column_kinds(frame)
-
-
-def _result_values_match(
-    session: InteractiveSessionState,
-    connector: Any,
-    sql: str,
-    rewritten_frame: Any,
-    kind: str,
-) -> bool:
-    """Whether *sql* and an already-run rewrite round to the same result."""
-    try:
-        original_frame = execute_chat_sql(connector, sql, kind=f"{kind} original")
-    except Exception as exc:  # noqa: BLE001 — an unverified rewrite is not submitted
-        logger.warning(
-            "[%s] %s could not be compared (%s); keeping the previous SQL",
-            session.task_id,
-            kind,
-            exc,
-        )
-        return False
-    if result_values_digest(original_frame) == result_values_digest(rewritten_frame):
-        return True
-    logger.warning(
-        "[%s] %s changed the result values; keeping the previous SQL",
-        session.task_id,
+    return sql_postprocess.keep_if_it_runs(
+        _session_connector(session),
+        sql,
+        rewritten,
         kind,
+        same_values=same_values,
+        label=session.task_id,
     )
-    return False
 
 
 def _stabilize_submitted_order(
@@ -999,10 +717,7 @@ def _stabilize_submitted_order(
 
     Runs after the numeric-type flip so a flip back to ``double precision``
     does not undo the chronological average, and so an integer ``SUM`` is not
-    wrapped again as ``numeric``. Each rewrite is kept only if it executes.
-    The integer sum is also kept only when its values match: a fractional
-    ``numeric`` or ``real`` rounds into ``int`` and the rewritten statement
-    still runs.
+    wrapped again as ``numeric``.
 
     The kinds are those of the last rewrite that ran, or ``None`` when nothing
     was rewritten. ``first_submit_values_digest`` is not taken from these
@@ -1012,31 +727,13 @@ def _stabilize_submitted_order(
     dialect = _postgres_dialect(session)
     if dialect is None or not sql.strip():
         return sql, None
-    kinds: list | None = None
-
-    def _apply(rewritten: str, label: str, *, same_values: bool = False) -> None:
-        nonlocal sql, kinds
-        sql, step_kinds = _submit_if_it_runs(
-            session, sql, rewritten, label, same_values=same_values
-        )
-        if step_kinds is not None:
-            kinds = step_kinds
-
-    _apply(order_groups_by_identifier(sql, dialect), "grouped identifier tie-break")
-    _apply(
-        order_periods_chronologically(sql, dialect),
-        "chronological order for a per-period ranking",
+    return sql_postprocess.stabilize_order(
+        _session_connector(session),
+        sql,
+        dialect,
+        lambda statement: _real_column_names(session, statement),
+        session.task_id,
     )
-    _apply(
-        sum_decimal_casts_to_integer(sql, dialect),
-        "integer sum of a whole-number cast",
-        same_values=True,
-    )
-    _apply(
-        float_json_arithmetic(sql, dialect, _real_column_names(session, sql)),
-        "float arithmetic for a real column mixed with JSON metrics",
-    )
-    return sql, kinds
 
 
 def apply_user_answer(session: InteractiveSessionState, answer: str) -> None:
@@ -1050,7 +747,7 @@ def apply_user_answer(session: InteractiveSessionState, answer: str) -> None:
         last_turn = session.clarify_history[-1]
         relevant_knowledge = session._grounded_knowledge or ""
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             merge_future = pool.submit(
                 merge_clarification,
                 session.working_question,
@@ -1065,29 +762,9 @@ def apply_user_answer(session: InteractiveSessionState, answer: str) -> None:
                 relevant_knowledge,
                 list(session.incomplete_formula_terms),
                 _get_llm(),
-                None,
-                _format_resolved_schema_terms(session._cached_resolved_hits or []),
-            )
-            prune_future = pool.submit(
-                prune_resolved_terms,
-                list(session.persistent_unresolved),
-                last_turn,
-                _get_fast_llm(),
             )
             merged = merge_future.result()
             gaps = completeness_future.result()
-            pruned = prune_future.result()
-            newly_resolved = set(session.persistent_unresolved) - set(pruned)
-            session.resolved_persistent.update(newly_resolved)
-            session.persistent_unresolved = pruned
-
-            if session._cached_vdb_only_norms:
-                remaining_vdb = prune_resolved_terms(
-                    sorted(session._cached_vdb_only_norms),
-                    last_turn,
-                    _get_fast_llm(),
-                )
-                session._cached_vdb_only_norms = set(remaining_vdb)
 
         if merged:
             session.working_question = merged
@@ -1111,4 +788,4 @@ def apply_submit_result(session: InteractiveSessionState, result: dict) -> None:
     # contaminate round-1 debug turns with follow-up instruction / cross-round logic.
     if session.prior_round_question is None and result.get("phase_completed") == 1:
         session.prior_round_question = session.working_question
-        session.prior_round_sql = session.path_state.get("sql_code", "")
+        session.prior_round_sql = _submitted_sql(session)
