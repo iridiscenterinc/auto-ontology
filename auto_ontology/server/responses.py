@@ -18,7 +18,7 @@ API change.
 
 from __future__ import annotations
 
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from auto_ontology.server.models import (
     ApiModel as _Payload,  # extra="allow" base — see the module docstring
@@ -54,6 +54,8 @@ from auto_ontology.server.models import (
     SqlExpressionValidationResult,
     SqlValidationResult,
     SsoFederationState,
+    SupplementEnrichment,
+    SupplementNote,
     TableColumns,
     TableExplorationDetails,
     TableSummary,
@@ -78,6 +80,8 @@ JsonObject = dict[str, Any]
 
 __all__ = [
     "ChatCancelResponse",
+    "StarterQuestionItem",
+    "StarterQuestionsResponse",
     "ColumnAttributeExplorationDetailsResponse",
     "ColumnAttributePageResponse",
     "ColumnAttributePatchResponse",
@@ -135,6 +139,8 @@ __all__ = [
     "SqlValidationResponse",
     "SsoFederationResponse",
     "StatusResponse",
+    "SupplementEnrichmentListResponse",
+    "SupplementNoteListResponse",
     "TableColumnsPageResponse",
     "TableExplorationDetailsResponse",
     "TableListResponse",
@@ -239,6 +245,17 @@ class SemanticRunningResponse(_Payload):
 
 class ChatCancelResponse(_Payload):
     cancelled: bool
+
+
+class StarterQuestionItem(_Payload):
+    kind: Literal["trend", "ranking", "comparison", "kpi"]
+    text: str
+
+
+class StarterQuestionsResponse(_Payload):
+    """Questions for the empty chat, built from the connected semantic layer."""
+
+    questions: list[StarterQuestionItem]
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +422,10 @@ SqlAttributeResponse = DataResponse[SqlAttribute]
 SqlAttributeListResponse = ListResponse[SqlAttribute]
 SqlAttributePageResponse = PagedListResponse[SqlAttribute]
 SqlExpressionValidationResponse = DataResponse[SqlExpressionValidationResult]
+
+# Supplements
+SupplementEnrichmentListResponse = ListResponse[SupplementEnrichment]
+SupplementNoteListResponse = ListResponse[SupplementNote]
 
 # Exploration
 ExplorationEdgeListResponse = ListResponse[ExplorationEdge]
